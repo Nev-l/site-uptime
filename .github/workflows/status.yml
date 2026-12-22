@@ -1,0 +1,59 @@
+# Status for members: the first site in SITES only (the live site), every 5 minutes, posted to the
+# STATUS_WEBHOOK secret (the Discord #announcements channel) when it goes down or comes back. Plain wording,
+# no site names or addresses. Its own workflow, so its up/down history is apart from check.yml's
+# (which watches every site, staging included, and posts to the staff webhook).
+name: status
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      test:
+        description: Post a test message
+        type: boolean
+        default: false
+permissions:
+  actions: read
+concurrency:
+  group: status
+  cancel-in-progress: false
+jobs:
+  status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check
+        env:
+          HOOK: ${{ secrets.STATUS_WEBHOOK }}
+          SITES: ${{ secrets.SITES }}
+          GH_TOKEN: ${{ github.token }}
+          TEST: ${{ inputs.test }}
+        run: |
+          set -u
+          while read -r label url; do
+            [ -n "$url" ] && { echo "::add-mask::$label"; echo "::add-mask::$url"; }
+          done <<< "$SITES"
+          [ -n "$HOOK" ] || { echo "STATUS_WEBHOOK not set"; exit 0; }
+          post() {
+            jq -n --arg c "$1" '{content: $c, allowed_mentions: {parse: []}}' |
+              curl -fsS -m 15 -H 'content-type: application/json' -d @- "$HOOK" >/dev/null || echo "post failed"
+          }
+          [ "${TEST:-false}" = "true" ] && post "✅ Status updates connected: we'll post here if the site stops answering, and when it's back."
+          url=$(awk 'NF >= 2 { print $2; exit }' <<< "$SITES")
+          [ -n "$url" ] || { echo "No sites set"; exit 1; }
+          # Up = HTTP 200. Three tries, 20s apart.
+          up=0
+          for i in 1 2 3; do
+            [ "$(curl -s -o /dev/null -m 20 -w '%{http_code}' "$url")" = 200 ] && { up=1; break; }
+            sleep 20
+          done
+          prev=$(gh run list -R "$GITHUB_REPOSITORY" -w status.yml -L 20 --json databaseId,status,conclusion \
+            --jq "[.[] | select(.status == \"completed\" and .databaseId != $GITHUB_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\"))][0].conclusion // \"success\"")
+          if [ "$up" = 0 ]; then
+            echo "Down"
+            [ "$prev" = "success" ] && post "⚠️ The site isn't answering right now. We're looking into it and will post here when it's back."
+            exit 1
+          fi
+          echo "Up"
+          [ "$prev" = "failure" ] && post "✅ The site is back up."
+          exit 0
